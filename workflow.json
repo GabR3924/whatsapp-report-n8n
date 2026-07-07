@@ -1,0 +1,518 @@
+{
+  "name": "WhatsApp report",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -320,
+        48
+      ],
+      "id": "01480fa8-b07f-444e-8e9b-828c659ac0cb",
+      "name": "Telegram Trigger",
+      "webhookId": "b71f2a00-4b54-4814-a235-50c78d84a9d2",
+      "credentials": {
+        "telegramApi": {
+          "id": "tIIUPH71yPfGeJqc",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://zqlvbmdojxbbkvsgrngc.supabase.co/rest/v1/medicamentos?select=id,nombre,nombre_normalizado",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            },
+            {
+              "name": "Authorization",
+              "value": "Bearer  sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        496,
+        -128
+      ],
+      "id": "32641812-f5ef-49ba-a3fc-e4710d88b5d6",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "const telegramData = $('Telegram Trigger').first().json.message;\nconst textoMensaje = telegramData.text;\nconst enviadoPor = telegramData.from.first_name;\nconst catalogo = $('HTTP Request').all().map(item => item.json).filter(item => item && item.nombre);\n\nfunction normalizar(texto) {\n  if (!texto || typeof texto !== 'string') return \"\";\n  return texto\n    .toLowerCase()\n    .normalize(\"NFD\")\n    .replace(/[\\u0300-\\u036f]/g, \"\")\n    .replace(/[^a-z0-9\\s]/g, \"\")\n    .trim();\n}\n\nfunction trigramas(texto) {\n  const t = normalizar(texto);\n  const grams = new Set();\n  for (let i = 0; i < t.length - 2; i++) {\n    grams.add(t.slice(i, i + 3));\n  }\n  return grams;\n}\n\nfunction similitud(a, b) {\n  const ga = trigramas(a);\n  const gb = trigramas(b);\n  if (ga.size === 0 || gb.size === 0) return 0;\n  const interseccion = [...ga].filter(g => gb.has(g)).length;\n  return interseccion / Math.max(ga.size, gb.size);\n}\n\n// ── PARSEO ────────────────────────────────────────────────────\nconst textoLimpio = textoMensaje.trim();\n\n// El nombre termina donde empieza el primer número\nconst primerNumeroIdx = textoLimpio.search(/\\d/);\n\nlet nombre_raw = textoLimpio;\nlet resto = \"\";\n\nif (primerNumeroIdx > 0) {\n  nombre_raw = textoLimpio.slice(0, primerNumeroIdx).trim();\n  resto = textoLimpio.slice(primerNumeroIdx).trim();\n} else if (primerNumeroIdx === 0) {\n  nombre_raw = \"\";\n  resto = textoLimpio;\n}\n\n// Juntar número con su unidad si están separados: \"500 mg\" → \"500mg\"\nconst restoNorm = resto.replace(/(\\d+\\.?\\d*)\\s+(mg|ml|g|mcg|ui|ug|u|%)/gi, '$1$2');\n\n// Extraer todos los tokens numéricos\nconst regexNumUnidad = /(\\d+\\.?\\d*)(mg|ml|g|mcg|ui|ug|%)?/gi;\nconst matches = [...restoNorm.matchAll(regexNumUnidad)];\n\nlet dosis = null;\nlet cantidad = null;\nlet unidad = null;\n\nif (matches.length >= 1) {\n  const m0 = matches[0];\n  dosis = m0[2] ? `${m0[1]}${m0[2]}` : m0[1];\n}\n\nif (matches.length >= 2) {\n  const m1 = matches[1];\n  cantidad = m1[1];\n  const despuesCantidad = restoNorm.slice(restoNorm.indexOf(m1[0]) + m1[0].length).trim();\n  const tokens = despuesCantidad.split(/\\s+/).filter(t => t.length > 0);\n  unidad = tokens[0] || m1[2] || null;\n}\n\n// ── ÁREA ─────────────────────────────────────────────────────\n// El área es lo último después de todos los números y unidades\n// Se detecta como la última palabra que no sea número ni unidad conocida\nconst unidadesConocidas = /^(mg|ml|g|mcg|ui|ug|u|cajas?|blisters?|sobres?|unidades?|amp|viales?)$/i;\nconst numerosRegex = /^\\d+\\.?\\d*$/;\n\nconst tokensResto = restoNorm.split(/\\s+/).filter(t => t.length > 0);\nlet area = null;\n\n// Buscar desde el final el primer token que no sea número ni unidad\nfor (let i = tokensResto.length - 1; i >= 0; i--) {\n  const token = tokensResto[i];\n  if (!numerosRegex.test(token) && !unidadesConocidas.test(token)) {\n    area = token;\n    break;\n  }\n}\n\n// ── BÚSQUEDA EN CATÁLOGO ──────────────────────────────────────\nconst sugerencias = catalogo\n  .map(item => ({\n    id: item.id,\n    nombre: item.nombre,\n    score: similitud(normalizar(nombre_raw), normalizar(item.nombre))\n  }))\n  .filter(item => item.score > 0.3)\n  .sort((a, b) => b.score - a.score)\n  .slice(0, 1);\n\nconst encontrado = sugerencias.length > 0;\n\nreturn [{\n  json: {\n    texto_original: textoMensaje,\n    enviado_por: enviadoPor,\n    nombre_detectado: nombre_raw || null,\n    medicamento_id: encontrado ? sugerencias[0].id : null,\n    medicamento_nombre: encontrado ? sugerencias[0].nombre : null,\n    dosis: dosis || null,\n    cantidad: cantidad || null,\n    unidad: unidad || null,\n    area: area || null,\n    clasificado: encontrado ? \"true\" : \"false\",\n    score: encontrado ? sugerencias[0].score : 0\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        752,
+        -128
+      ],
+      "id": "51f671e5-f969-4e22-89ca-d4c3e245ac31",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": " https://zqlvbmdojxbbkvsgrngc.supabase.co/rest/v1/registros_insumos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "texto_original",
+              "value": "={{ $json.texto_original }}"
+            },
+            {
+              "name": "medicamento_id",
+              "value": "={{ $json.medicamento_id }}"
+            },
+            {
+              "name": "enviado_por",
+              "value": "={{ $json.enviado_por }}"
+            },
+            {
+              "name": "clasificado",
+              "value": "={{ $json.clasificado }}"
+            },
+            {
+              "name": "dosis",
+              "value": "={{ $json.dosis }}"
+            },
+            {
+              "name": "cantidad",
+              "value": "={{ $json.cantidad }}"
+            },
+            {
+              "name": "area",
+              "value": "={{ $json.area }}"
+            },
+            {
+              "name": "unidad",
+              "value": "={{ $json.unidad }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1312,
+        -208
+      ],
+      "id": "dcf8767f-98f2-4b68-9cee-f6457f5c659b",
+      "name": "HTTP Request1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "64865f1d-4c47-4daf-9fa7-2b2a5f16e719",
+              "leftValue": "={{ $json.clasificado }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1024,
+        -144
+      ],
+      "id": "1be0bb19-d2d5-46ec-b76d-8caf0ddec715",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": " https://zqlvbmdojxbbkvsgrngc.supabase.co/rest/v1/registros_insumos",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "texto_original",
+              "value": "={{ $json.texto_original }}"
+            },
+            {
+              "name": "enviado_por",
+              "value": "={{ $json.enviado_por }}"
+            },
+            {
+              "name": "clasificado",
+              "value": "={{ $json.clasificado }}"
+            },
+            {
+              "name": "dosis",
+              "value": "={{ $json.dosis }}"
+            },
+            {
+              "name": "cantidad",
+              "value": "={{ $json.cantidad }}"
+            },
+            {
+              "name": "area",
+              "value": "="
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1312,
+        -16
+      ],
+      "id": "aa59cc96-7152-4df6-88f2-1d3b541ee620",
+      "name": "HTTP Request2"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "=registro",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "d682c3ca-bc47-4998-9a46-ae8d882ff285"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "f51a7b56-9102-462e-b325-d15a19efec14",
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "=consulta",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "f372e1fe-91cd-4ca6-afac-19773d4a308f",
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "=ignorar",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        176,
+        32
+      ],
+      "id": "b2eca92c-6f3f-447d-9d0b-cd487b7cc2bb",
+      "name": "Switch",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "url": "https://zqlvbmdojxbbkvsgrngc.supabase.co/rest/v1/registros_insumos?select=texto_original,cantidad,dosis,unidad,clasificado,created_at",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            },
+            {
+              "name": "Authorization",
+              "value": "Bearer  sb_publishable_LrUoQ0icdzJbeoEm-Dutpg_Pz62dHG6"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        480,
+        160
+      ],
+      "id": "090f8b1a-b06f-4cc3-9308-da04a7ac5a42",
+      "name": "HTTP Request3"
+    },
+    {
+      "parameters": {
+        "jsCode": "const datos = $('HTTP Request3').all().map(i => i.json);\nconst comando = $('Code').first().json.comando;\nconst parametro = $('Code').first().json.parametro;\nconst chatId = $('Code').first().json.chat_id;\n\nlet mensaje = '';\n\nif (comando === '/hoy') {\n  if (datos.length === 0) {\n    mensaje = 'No hay registros de hoy.';\n  } else {\n    mensaje = '📋 *Registros de hoy*\\n\\n';\n    datos.forEach(d => {\n      const nombre = d.medicamento_nombre || d.nombre_detectado || 'Sin clasificar';\n      const dosis = d.dosis ? ` ${d.dosis}` : '';\n      const cantidad = d.cantidad ? ` — ${d.cantidad}` : '';\n      const unidad = d.unidad ? ` ${d.unidad}` : '';\n      mensaje += `• ${nombre}${dosis}${cantidad}${unidad}\\n`;\n    });\n  }\n} else if (comando === '/pendientes') {\n  if (datos.length === 0) {\n    mensaje = 'No hay registros pendientes.';\n  } else {\n    mensaje = '⚠️ *Pendientes por clasificar*\\n\\n';\n    datos.forEach(d => {\n      mensaje += `• ${d.texto_original}\\n`;\n    });\n  }\n} else if (comando === '/resumen') {\n  if (datos.length === 0) {\n    mensaje = `No hay registros de *${parametro}* hoy.`;\n  } else {\n    mensaje = `📋 *${parametro.toUpperCase()}*\\n\\n`;\n    datos.forEach(d => {\n      const dosis = d.dosis ? ` ${d.dosis}` : '';\n      const cantidad = d.cantidad ? ` — ${d.cantidad}` : '';\n      const unidad = d.unidad ? ` ${d.unidad}` : '';\n      mensaje += `• ${d.nombre}${dosis}${cantidad}${unidad}\\n`;\n    });\n  }\n}\n\nreturn [{ json: { chat_id: chatId, texto: mensaje } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        688,
+        160
+      ],
+      "id": "33e5f39e-97a1-479d-a587-c16b31906bd1",
+      "name": "Code in JavaScript2"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ $('Telegram Trigger').item.json.message.text }}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        896,
+        160
+      ],
+      "id": "2d6575b5-3822-4a3d-924e-33043e3f7f96",
+      "name": "Send a text message",
+      "webhookId": "109a1603-13bc-4141-9a9e-f50eef6714cd",
+      "credentials": {
+        "telegramApi": {
+          "id": "tIIUPH71yPfGeJqc",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const texto = $('Telegram Trigger').first().json.message.text.trim();\nconst chatId = $('Telegram Trigger').first().json.message.chat.id;\n\n// Ignorar comandos del sistema\nconst comandosConsulta = ['/resumen', '/pendientes', '/hoy', '/total'];\nconst esConsulta = comandosConsulta.some(c => texto.toLowerCase().startsWith(c));\nconst esComando = texto.startsWith('/') && !esConsulta;\n\nreturn [{\n  json: {\n    chat_id: chatId,\n    texto_original: texto,\n    tipo: esComando ? 'ignorar' : esConsulta ? 'consulta' : 'registro',\n    comando: esConsulta ? texto.split(' ')[0].toLowerCase() : null,\n    parametro: esConsulta ? texto.split(' ').slice(1).join(' ') : null\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -64,
+        48
+      ],
+      "id": "2938a47e-25c3-4e91-ba14-b84eb159a6ad",
+      "name": "Code"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "HTTP Request3": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript2": {
+      "main": [
+        [
+          {
+            "node": "Send a text message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "d8772327-c898-4156-a730-68201ca57104",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "e548db2a77032f03e5b2dee0062e1f41cfd9c14fc624fecb370685314cae92cf"
+  },
+  "nodeGroups": [],
+  "id": "MhOjD2hz5u861B9L",
+  "tags": []
+}
